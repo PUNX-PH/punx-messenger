@@ -1,0 +1,173 @@
+name: Build Android release (Google Play bundle)
+
+# Builds the signed .aab for Google Play on a GitHub runner, so the release keystore does not have to be on the
+# machine that builds. Run it by hand: Actions > "Build Android release" > Run workflow (see docs/RELEASE.md).
+#
+# Signing secrets (Settings > Secrets and variables > Actions; set once, from the PC that has the keystore):
+#   ANDROID_KEYSTORE_B64        the upload keystore (.jks), base64
+#   ANDROID_KEYSTORE_PASSWORD   its store password
+#   ANDROID_KEY_ALIAS           the key alias (upload)
+#   ANDROID_KEY_PASSWORD        the key password
+# Optional repository VARIABLE (not a secret): ANDROID_UPLOAD_CERT_SHA1, the SHA-1 Play shows for your upload
+# key. If set, the build fails when the bundle is signed with anything else.
+#
+# Two rules this file keeps (tests/android-release-workflow.test.mjs fails if they are broken):
+#  - The real key is only ever used on a MANUAL run (workflow_dispatch). The repository is public, so no
+#    pull_request or push trigger may reach the secrets.
+#  - A pull request that changes this file runs the whole pipeline with a ONE-OFF key made on the runner,
+#    so the workflow is proven before anyone needs it. That bundle is named THROWAWAY and cannot go to Play.
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Build number (versionCode). Leave empty to use the one in android_app/pubspec.yaml (+N). It must be higher than the last one on Play.'
+        required: false
+        type: string
+      throwaway_key:
+        description: 'Test the pipeline only: sign with a one-off key made on the runner (the bundle cannot be uploaded to Play).'
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/android-release.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the signed bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # A pull request is always a test with the one-off key; only a manual run can use the real one.
+      THROWAWAY: ${{ github.event_name == 'pull_request' || inputs.throwaway_key }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+    defaults:
+      run:
+        working-directory: android_app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          # The version the project is developed and checked against (the same as ci.yml).
+          flutter-version: 3.44.8
+          cache: true
+
+      - run: flutter pub get
+
+      # The only step that touches the signing secrets. Writes android/key.properties (gitignored; the
+      # Gradle file refuses to build a release without it, and never signs with the debug key by itself).
+      - name: Prepare the signing key
+        env:
+          # Only a manual run loads the real secrets at all (a pull request gets empty values).
+          KEYSTORE_B64: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          STORE="$RUNNER_TEMP/upload.jks"
+          if [ "$THROWAWAY" = "true" ]; then
+            echo "::notice::Test run: signing with a one-off key made on this runner. This bundle can NOT be uploaded to Play."
+            KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            echo "::add-mask::$KEYSTORE_PASSWORD"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            KEY_ALIAS=upload
+            keytool -genkeypair -keystore "$STORE" -storetype PKCS12 -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 2 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=THROWAWAY TEST KEY, O=not for upload"
+          else
+            for v in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [ -z "${!v:-}" ]; then
+                echo "::error::The secret ANDROID_$v is not set (see the top of .github/workflows/android-release.yml and docs/RELEASE.md)."
+                exit 1
+              fi
+            done
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$STORE"
+            test -s "$STORE" || { echo "::error::ANDROID_KEYSTORE_B64 decoded to an empty file."; exit 1; }
+          fi
+          # A properties file: a backslash in a value would be an escape, so double it.
+          esc() { printf '%s' "${1//\\/\\\\}"; }
+          {
+            printf 'storeFile=%s\n' "$STORE"
+            printf 'storePassword=%s\n' "$(esc "$KEYSTORE_PASSWORD")"
+            printf 'keyAlias=%s\n' "$(esc "$KEY_ALIAS")"
+            printf 'keyPassword=%s\n' "$(esc "$KEY_PASSWORD")"
+          } > android/key.properties
+
+      - name: Build the bundle
+        run: |
+          set -euo pipefail
+          ARGS=""
+          if [ -n "${BUILD_NUMBER:-}" ]; then
+            case "$BUILD_NUMBER" in (*[!0-9]*|'') echo "::error::The build number must be a whole number."; exit 1;; esac
+            ARGS="--build-number=$BUILD_NUMBER"
+          fi
+          flutter build appbundle --release $ARGS
+
+      # Which key actually signed it, from the file, not from the config: the debug key must never get through.
+      - name: Check the signature
+        env:
+          UPLOAD_SHA1: ${{ vars.ANDROID_UPLOAD_CERT_SHA1 }}
+        run: |
+          set -euo pipefail
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          jarsigner -verify "$AAB"
+          keytool -printcert -jarfile "$AAB" | tee "$RUNNER_TEMP/cert.txt"
+          if grep -qi "Android Debug" "$RUNNER_TEMP/cert.txt"; then
+            echo "::error::The bundle is signed with the Android DEBUG key. Play would reject it."
+            exit 1
+          fi
+          if [ "$THROWAWAY" = "true" ]; then
+            grep -q "THROWAWAY TEST KEY" "$RUNNER_TEMP/cert.txt" || { echo "::error::The test bundle is not signed with the one-off key."; exit 1; }
+          fi
+          SHA1="$(grep -m1 'SHA1:' "$RUNNER_TEMP/cert.txt" | sed 's/.*SHA1: *//')"
+          if [ "$THROWAWAY" != "true" ] && [ -n "${UPLOAD_SHA1:-}" ]; then
+            want="$(printf '%s' "$UPLOAD_SHA1" | tr -d ': ' | tr a-f A-F)"
+            got="$(printf '%s' "$SHA1" | tr -d ': ' | tr a-f A-F)"
+            [ "$want" = "$got" ] || { echo "::error::Signed with a key whose SHA-1 is $SHA1, not the one in ANDROID_UPLOAD_CERT_SHA1."; exit 1; }
+          fi
+          VERSION="$(grep -m1 '^version:' pubspec.yaml | sed 's/version: *//')"
+          {
+            echo "### Android bundle"
+            if [ "$THROWAWAY" = "true" ]; then echo "**TEST RUN (one-off key): do not upload this to Play.**"; fi
+            echo "- pubspec version: \`$VERSION\`${BUILD_NUMBER:+ (build number overridden to \`$BUILD_NUMBER\`)}"
+            echo "- signing certificate SHA-1: \`$SHA1\`"
+            echo "- size: $(du -h "$AAB" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Name the file
+        id: name
+        run: |
+          VERSION="$(grep -m1 '^version:' pubspec.yaml | sed 's/version: *//; s/+/-build/')"
+          SUFFIX=""
+          if [ "$THROWAWAY" = "true" ]; then SUFFIX="-THROWAWAY-KEY-do-not-upload"; fi
+          echo "artifact=plexus-android-$VERSION$SUFFIX" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: android_app/build/app/outputs/bundle/release/app-release.aab
+          # The repository is public: keep the file only as long as it is needed.
+          retention-days: 7
+          if-no-files-found: error
+
+      # Whatever happened above, the key does not stay on the runner.
+      - name: Remove the key
+        if: always()
+        run: rm -f android/key.properties "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/cert.txt"
