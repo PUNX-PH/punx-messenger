@@ -67,6 +67,50 @@ Verify identity from the artefact, never from the config:
 aapt dump badging app-arm64-v8a-release.apk | head -1
 ```
 
+## Building on GitHub (no keystore on the machine)
+
+`.github/workflows/android-release.yml` builds the signed `.aab` on a GitHub runner, so the keystore does not have
+to be on the PC that builds. It is started **by hand**, and it is the only thing that ever uses the signing secrets.
+
+**Once, from the PC that has the keystore** (the commands read the file and send it straight to GitHub; nothing is
+printed, and the `gh` ones without a value ask for it, hidden):
+
+```powershell
+# the keystore (as text); adjust the path
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\WebProjects\Keys\punx-upload.jks")) | gh secret set ANDROID_KEYSTORE_B64 --repo PUNX-PH/punx-messenger
+gh secret set ANDROID_KEYSTORE_PASSWORD --repo PUNX-PH/punx-messenger   # asks for the value
+gh secret set ANDROID_KEY_ALIAS --repo PUNX-PH/punx-messenger           # upload
+gh secret set ANDROID_KEY_PASSWORD --repo PUNX-PH/punx-messenger        # asks for the value
+```
+
+Optional but worth it: tell the workflow which key you expect, so it refuses to build with any other. It is not a
+secret (it is the fingerprint Play shows for your upload key, Play Console > Test and release > App signing):
+
+```powershell
+gh variable set ANDROID_UPLOAD_CERT_SHA1 --repo PUNX-PH/punx-messenger --body "AA:BB:CC:..."
+```
+
+**Each release:** GitHub > Actions > *Build Android release (Google Play bundle)* > Run workflow. Leave the build number
+empty to use the one in `android_app/pubspec.yaml` (`version: 1.3.0+7`), or type a higher one (it must be higher than
+the last on Play). Or:
+
+```bash
+gh workflow run android-release.yml --repo PUNX-PH/punx-messenger -f build_number=8
+gh run watch --repo PUNX-PH/punx-messenger          # then:  gh run download <run id> --repo PUNX-PH/punx-messenger
+```
+
+The run checks, from the finished file, that it is **not** signed with the debug key (and, if the variable is set, that
+it is signed with yours), writes the version and the certificate SHA-1 on the run's summary page, and keeps the file
+as an artifact for **7 days** (the repository is public: anyone signed in to GitHub could download it, so it is not
+kept longer; the bundle holds no secret, the keystore never leaves the runner and is deleted at the end).
+
+**A test run that needs no secrets:** a pull request that changes the workflow file runs the whole pipeline with a
+one-off key made on the runner (the same from *Run workflow* with "throwaway_key" ticked). Its file is named
+`...-THROWAWAY-KEY-do-not-upload` and cannot go to Play.
+
+Not exercised against the real keystore until the secrets are set and a manual run has been made: the first real run is
+the first time the signed file exists. Check it as in "Signing" above (`unzip -l app-release.aab | grep META-INF`).
+
 ## ⚠️ Google Sign-In breaks on Play unless you add the SHA-1
 
 This one is invisible until real users hit it: the build works, sideloading

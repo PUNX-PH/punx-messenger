@@ -171,7 +171,7 @@ In the user's own Terminal tab PowerShell blocks `npx`; use `npx.cmd`.
 
 **#28 — appearance and preferences** (section 24): theme, background, accent colour, text size, spacing, font, contrast, reduced motion, clock, send key, message grouping and the tab-title count, saved to the account.
 
-Test counts on `main` at the end: **Flutter 1165**, **Node 1078** (sound, presence identity, lazy loader, iOS setup, chat identity, camera, attachments, threads, search filters, thread unread, spoilers, formatting, accent folding, people picker), Worker 102, Firestore rules 216 (with the caveat in section 3).
+Test counts on `main` at the end: **Flutter 1165**, **Node 1093** (sound, presence identity, lazy loader, iOS setup, chat identity, camera, attachments, threads, search filters, thread unread, spoilers, formatting, accent folding, people picker), Worker 102, Firestore rules 216 (with the caveat in section 3).
 
 
 ## 3. Found but not fixed, and corrections
@@ -1511,3 +1511,20 @@ For channels the right-click menu is now open to every member on a text channel 
 **Not fixed, on purpose** (as section 92): a double space inside quotes collapsed by a filter button; Devanagari vowel signs folding with accents; whether tapping a chip drops the keyboard on a real phone (needs a device).
 
 **NOT checked.** **No phone, emulator or Mac**: the speed on a phone (above), pressing a chip with the keyboard up.
+
+## 94. A GitHub workflow that builds the signed Google Play bundle (PR #102)
+
+**Why.** The release keystore lives on one PC, so every Play build needed that PC with Flutter, the Android SDK and the JDK set up (`docs/RELEASE.md`). The workflow builds the signed `.aab` on a GitHub runner instead.
+
+**No app, data, rules or Worker change.** A new workflow, a docs section and a test. **Nothing needs deploying.**
+
+**What.** `.github/workflows/android-release.yml` ("Build Android release (Google Play bundle)"):
+- **Started by hand** (Actions > Run workflow, or `gh workflow run android-release.yml -f build_number=8`); the build number is optional (empty = the `+N` in `pubspec.yaml`).
+- Builds with the same pinned Flutter as `ci.yml` (3.44.8) and Java 17: `flutter build appbundle --release`.
+- Signs with **four repository secrets** that you set once from the PC that has the keystore: `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (the commands are in `docs/RELEASE.md`; the keystore goes to GitHub as text, straight from the file, never printed). An optional repository **variable** `ANDROID_UPLOAD_CERT_SHA1` makes the build fail unless the bundle is signed with that key.
+- **Checks the finished file**, not the config: `jarsigner -verify`, then the certificate (`keytool -printcert -jarfile`) must not be the Android debug key, and must match the variable if it is set. Writes the pubspec version and the certificate SHA-1 on the run's summary page. The file is an **artifact kept 7 days** (the repository is public).
+- **The key is only ever used on a manual run.** A `pull_request` that changes this one file runs the whole pipeline with a **one-off key made on the runner** (so the workflow is proven without secrets); its file is named `...-THROWAWAY-KEY-do-not-upload`. Pull requests never load the secrets at all (the secret lines are guarded by `github.event_name == 'workflow_dispatch'`). The key and its properties file are deleted at the end of the job, also after a failure.
+
+**Checked.** 15 new Node tests (1093 in all pass) that pin the safety rules of the file: manual trigger only (no `push`, no `pull_request_target`, a pull request only for this file), read-only permissions, exactly four secrets and each one guarded, a pull request always using the one-off key, the one-off password masked, no secret printed or traced (also `-euxo`), the backslash escape, the stop on a missing secret or an empty keystore, the checks of the signed file, no `${{ }}` of an input inside a shell command (the build number goes through an environment variable and must be digits), the same Flutter as `ci.yml`, 7 days, the key removed last and with `if: always()`, the Gradle file still refusing a release without `key.properties`, and the docs naming the same secrets. **23 deliberate breakages of the workflow, all caught** (two first survived, `set -euxo` and a loose check of the one-off key; the tests were tightened). The properties file the workflow writes was **read back with the Java `Properties` parser** (the one Gradle uses) for five awkward passwords (backslashes, colons, spaces, `=`, `#`, `$`, quotes): all correct, and three fail without the escaping. The whole pipeline is also run by GitHub on this very pull request with the one-off key (result in the PR).
+
+**NOT checked.** **The real key**: no secret was set, so the first manual run is the first time a signed bundle exists; check it as in `docs/RELEASE.md`. That the bundle's version code is higher than Play's last (the workflow cannot know; type a higher build number if it is not). A key password that starts with a space (the properties parser drops it; not handled). **Not done:** uploading to Play from the workflow (the file is still uploaded by hand in Play Console); an iOS counterpart already exists (`ios.yml`).
