@@ -102,6 +102,19 @@ test('it builds the way the project is checked: the pinned Flutter version, Java
   assert.match(code, /working-directory: android_app/)
 })
 
+test('it also builds a release APK for testing, signed with the same key as the bundle and never the debug key', () => {
+  assert.ok(code.includes('flutter build apk --release $ARGS'))
+  assert.ok(code.includes('app/outputs/flutter-apk/app-release.apk'))
+  assert.ok(code.includes('apksigner'))
+  assert.ok(code.includes('"$apk_sha1" != "$aab_sha1"'), 'the two files must carry the same certificate')
+  assert.ok(code.includes('::error::The APK is signed with the Android DEBUG key.'))
+  assert.ok(code.includes('name: ${{ steps.name.outputs.artifact }}-apk'))
+  // the APK is built after the bundle and checked before it is uploaded
+  assert.ok(code.indexOf('flutter build appbundle') < code.indexOf('flutter build apk'))
+  assert.ok(code.indexOf('- name: Check the APK signature') < code.lastIndexOf('actions/upload-artifact@v4'))
+  assert.ok(/rm -f android\/key\.properties[^\n]*apkcert\.txt/.test(code), 'the temp file goes too')
+})
+
 test('the file is kept 7 days (the repository is public) and a missing file is an error', () => {
   assert.match(code, /actions\/upload-artifact@v4/)
   assert.match(code, /retention-days: 7\b/)
