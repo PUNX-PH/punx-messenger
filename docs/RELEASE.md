@@ -108,6 +108,11 @@ kept longer; the bundle holds no secret, the keystore never leaves the runner an
 one-off key made on the runner (the same from *Run workflow* with "throwaway_key" ticked). Its file is named
 `...-THROWAWAY-KEY-do-not-upload` and cannot go to Play.
 
+**An APK to test on a phone:** the same run also builds `app-release.apk`, signed with the same upload key (the run
+checks that both files carry the same certificate and not the debug key). It is a second artifact on the run, named
+`plexus-android-<version>-build<N>-apk`; `gh run download <run id> --repo PUNX-PH/punx-messenger` fetches both. Enable
+"install unknown apps" on the phone, copy the file over and open it. Play does not take an APK; upload the `.aab`.
+
 Not exercised against the real keystore until the secrets are set and a manual run has been made: the first real run is
 the first time the signed file exists. Check it as in "Signing" above (`unzip -l app-release.aab | grep META-INF`).
 

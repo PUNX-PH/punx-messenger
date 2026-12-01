@@ -119,6 +119,15 @@ jobs:
           fi
           flutter build appbundle --release $ARGS
 
+      # The same code as an APK, to install straight on a phone or an emulator to test (Play only takes the bundle).
+      # Signed by the same key, so Google Sign-In behaves as it will for the bundle's upload key.
+      - name: Build the test APK
+        run: |
+          set -euo pipefail
+          ARGS=""
+          if [ -n "${BUILD_NUMBER:-}" ]; then ARGS="--build-number=$BUILD_NUMBER"; fi
+          flutter build apk --release $ARGS
+
       # Which key actually signed it, from the file, not from the config: the debug key must never get through.
       - name: Check the signature
         env:
@@ -151,6 +160,30 @@ jobs:
             echo "- size: $(du -h "$AAB" | cut -f1)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # The APK must carry the same key as the bundle (and never the debug key), read from the finished file.
+      - name: Check the APK signature
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          test -s "$APK"
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --print-certs "$APK" | tee "$RUNNER_TEMP/apkcert.txt"
+          if grep -qi "Android Debug" "$RUNNER_TEMP/apkcert.txt"; then
+            echo "::error::The APK is signed with the Android DEBUG key."
+            exit 1
+          fi
+          apk_sha1="$(grep -m1 'certificate SHA-1 digest:' "$RUNNER_TEMP/apkcert.txt" | sed 's/.*digest: *//' | tr -d ': ' | tr a-f A-F)"
+          aab_sha1="$(grep -m1 'SHA1:' "$RUNNER_TEMP/cert.txt" | sed 's/.*SHA1: *//' | tr -d ': ' | tr a-f A-F)"
+          if [ -z "$apk_sha1" ] || [ "$apk_sha1" != "$aab_sha1" ]; then
+            echo "::error::The APK and the bundle are not signed with the same key."
+            exit 1
+          fi
+          {
+            echo "### Android APK (for testing on a phone)"
+            echo "- same signing key as the bundle"
+            echo "- size: $(du -h "$APK" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Name the file
         id: name
         run: |
@@ -167,7 +200,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}-apk
+          path: android_app/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7
+          if-no-files-found: error
+
       # Whatever happened above, the key does not stay on the runner.
       - name: Remove the key
         if: always()
-        run: rm -f android/key.properties "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/cert.txt"
+        run: rm -f android/key.properties "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/cert.txt" "$RUNNER_TEMP/apkcert.txt"
